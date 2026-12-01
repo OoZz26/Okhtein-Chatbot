@@ -9,7 +9,9 @@ from app.domain.errors import AllProvidersFailedError, PermanentLLMError
 from app.domain.llm.fallback_chain import FallbackLLMProvider, ProviderSlot
 from app.domain.models import IncomingMessage, LLMResponse
 from app.domain.tools.base import ToolRegistry
-from app.services.chat_service import FOLLOW_UP_REASON, HOLDING_MESSAGE, ChatService
+from app.services.chat_service import ChatService
+from app.services.messages import HOLDING_MESSAGE
+from app.services.turn import FOLLOW_UP_REASON
 from tests.fakes import (
     InMemoryFollowUps,
     InMemoryProducts,

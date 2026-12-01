@@ -1,1 +1,1 @@
-"""The sales agent: tool-calling loop, system prompt and reply validation."""
+"""The sales agent: tool-calling loop, prompt builder and reply validator."""

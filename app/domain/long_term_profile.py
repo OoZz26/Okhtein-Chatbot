@@ -12,14 +12,12 @@ ELLIPSIS = "…"
 @dataclass(frozen=True)
 class LongTermProfile:
     slots: CustomerProfile = field(default_factory=CustomerProfile)
-    summary: str = ""
     products_shown: tuple[str, ...] = ()
-    summarized_until: datetime | None = None  # messages up to this time are already in `summary`
     updated_at: datetime | None = None
 
     @property
     def is_empty(self) -> bool:
-        return not self.slots.known() and not self.summary and not self.products_shown
+        return not self.slots.known() and not self.products_shown
 
     def merge_session(
         self, session: CustomerProfile, shown: Sequence[str], at: datetime, shown_limit: int
@@ -34,18 +32,12 @@ class LongTermProfile:
             updated_at=at,
         )
 
-    def with_summary(
-        self, summary: str, summarized_until: datetime, at: datetime, max_chars: int
-    ) -> "LongTermProfile":
-        return replace(
-            self, summary=bound(summary, max_chars), summarized_until=summarized_until, updated_at=at
-        )
-
-    def describe(self) -> str:
-        """The text the agent reads about this customer."""
+    def describe(self, visit_summaries: Sequence[str] = ()) -> str:
+        """The text the agent reads about this customer. `visit_summaries`: earlier visits, oldest first."""
         parts = []
-        if self.summary:
-            parts.append(f"Summary of earlier visits: {self.summary}")
+        if visit_summaries:
+            parts.append("Summaries of earlier visits (oldest first):")
+            parts.extend(f"- {summary}" for summary in visit_summaries)
         if self.slots.known():
             parts.append(f"Preferences: {self.slots.summary()}")
         if self.products_shown:

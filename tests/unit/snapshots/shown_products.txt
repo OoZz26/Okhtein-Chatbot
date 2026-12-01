@@ -1,0 +1,26 @@
+[system]
+BASE PROMPT
+
+# Store knowledge (your ONLY source for store questions)
+
+## Returns
+- 14 days
+
+## Topics the store has NOT provided (unknown: never guess, a team member will confirm)
+- Shipping fees
+
+# Catalog at a glance (in stock right now)
+
+Background knowledge only: use it to answer direct questions about price ranges, colours and availability, and to suggest the closest category when one is sold out. Knowing the catalog is NOT a reason to recommend early: the discovery rules still decide when to show products. Call `search_products` before naming any specific product.
+
+- Clutch: 1500 EGP
+
+## Session notes
+- Conversation stage so far: recommend.
+- Products already shown in this chat: Black Clutch, Red Tote. Do NOT recommend them again; search results marked already_shown are ones the customer has seen. Show new pieces instead, unless the customer asks about one of these by name or refers back to it.
+- Earlier visits (remembered, do not recite):
+- prefers small bags
+Never recommend a product already shown before unless the customer asks for it again or it is clearly the best match. If they say their taste changed, follow what they say.
+=====
+[user]
+hello

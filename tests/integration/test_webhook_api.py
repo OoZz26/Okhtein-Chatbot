@@ -10,10 +10,12 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from app.api.webhook import get_hmac_key, get_incoming_message_service
+from app.api.security import get_webhook_verifier
+from app.api.webhook import get_incoming_message_service
 from app.domain.agent.sales_agent import SalesAgent, load_system_prompt
 from app.domain.models import LLMResponse
 from app.domain.tools.base import ToolRegistry
+from app.infra.whatsapp.waha_signature import WahaSignatureVerifier
 from app.main import create_app
 from app.services.debouncer import Debouncer
 from tests.fakes import (
@@ -60,7 +62,7 @@ def wired_app(llm: FakeLLM) -> Wired:
     incoming, debouncer, gateway = make_incoming(make_chat_service(agent), products=[CLUTCH])
     app = create_app()
     app.dependency_overrides[get_incoming_message_service] = lambda: incoming
-    app.dependency_overrides[get_hmac_key] = lambda: KEY
+    app.dependency_overrides[get_webhook_verifier] = lambda: WahaSignatureVerifier(KEY)
     return Wired(app, gateway, debouncer)
 
 
@@ -104,12 +106,19 @@ async def test_unauthenticated_calls_are_rejected(wired: Wired, headers: dict[st
 
 async def test_missing_server_key_rejects_everything() -> None:
     wired = wired_app(FakeLLM([REPLY]))
-    wired.app.dependency_overrides[get_hmac_key] = lambda: ""
+    wired.app.dependency_overrides[get_webhook_verifier] = lambda: WahaSignatureVerifier("")
 
     response = await post(wired, WEBHOOK_BODY, {"X-Webhook-Hmac": "x"})
 
     assert response.status_code == 401
     assert wired.gateway.sent == []
+
+
+async def test_bad_signature_is_rejected_before_json_is_parsed(wired: Wired) -> None:
+    async with wired.client() as client:
+        response = await client.post("/webhook", content=b"not json {", headers={"X-Webhook-Hmac": "bad"})
+
+    assert response.status_code == 401  # a 400 here would mean the body was parsed first
 
 
 async def test_other_events_are_acknowledged_and_ignored(wired: Wired) -> None:

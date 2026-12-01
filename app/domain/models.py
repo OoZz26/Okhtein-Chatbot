@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal
 
-Role = Literal["system", "user", "assistant", "tool"]
+Role = Literal["system", "user", "assistant", "tool", "staff"]  # staff: a person typing from the store phone
 
 
 @dataclass(frozen=True)
@@ -103,6 +103,7 @@ class IncomingMessage:
     is_status: bool = False
     has_media: bool = False
     from_phone: bool = False  # sent by a person on the business phone (not by our own API calls)
+    media_kind: str = ""  # "photo", "voice note", "sticker", "video" or "file"; empty when there is no media
 
 
 @dataclass(frozen=True)

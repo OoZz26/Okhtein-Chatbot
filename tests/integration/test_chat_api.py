@@ -11,7 +11,8 @@ from app.domain.errors import LLMError
 from app.domain.models import LLMResponse
 from app.domain.tools.base import ToolRegistry
 from app.main import create_app
-from app.services.chat_service import HOLDING_MESSAGE, ChatService
+from app.services.chat_service import ChatService
+from app.services.messages import HOLDING_MESSAGE
 from tests.fakes import (
     FakeLLM,
     InMemoryProducts,

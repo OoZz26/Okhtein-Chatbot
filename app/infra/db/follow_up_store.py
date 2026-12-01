@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import utc_now
-from app.infra.db.models import FollowUpRow
+from app.infra.db.models import FollowUpRow, open_session_id
 
 
 class PostgresFollowUpStore:
@@ -17,6 +17,12 @@ class PostgresFollowUpStore:
         self._clock = clock
 
     async def flag(self, chat_id: str, reason: str) -> None:
-        row = FollowUpRow(chat_id=chat_id, reason=reason[:255], created_at=self._clock(), resolved=False)
+        row = FollowUpRow(
+            chat_id=chat_id,
+            reason=reason[:255],
+            created_at=self._clock(),
+            resolved=False,
+            session_id=open_session_id(chat_id),
+        )
         async with self._session_factory.begin() as session:
             session.add(row)

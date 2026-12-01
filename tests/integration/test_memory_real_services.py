@@ -12,9 +12,12 @@ from app.core.config import get_settings
 from app.domain.models import ChatMessage
 from app.infra.cache.redis_short_term import RedisShortTermMemory
 from app.infra.db.conversation_store import PostgresConversationStore
-from app.infra.db.models import CustomerRow, MessageRow
-from app.infra.db.session import create_engine, create_session_factory, create_tables
+from app.infra.db.migrator import upgrade_to_head
+from app.infra.db.models import ConversationSessionRow, CustomerRow, MessageRow
+from app.infra.db.session import create_engine, create_session_factory
+from app.infra.db.session_store import PostgresConversationSessionStore
 from app.services.memory_service import MemoryService
+from app.services.session_service import SessionService
 
 pytestmark = pytest.mark.integration
 
@@ -25,7 +28,7 @@ TEST_REDIS_DB = 15  # a scratch database, so the tests never touch real conversa
 async def engine() -> AsyncIterator[AsyncEngine]:
     s = get_settings()
     eng = create_engine(s.postgres_host, s.postgres_port, s.postgres_user, s.postgres_password, s.postgres_db)
-    await create_tables(eng)
+    await upgrade_to_head(eng)
     yield eng
     await eng.dispose()
 
@@ -47,11 +50,12 @@ def chat_id() -> str:
 
 def build_memory(engine: AsyncEngine, redis_client: Redis) -> MemoryService:
     s = get_settings()
+    factory = create_session_factory(engine)
     return MemoryService(
         RedisShortTermMemory(redis_client, s.history_limit, s.session_ttl_seconds),
-        PostgresConversationStore(create_session_factory(engine)),
+        PostgresConversationStore(factory),
+        SessionService(PostgresConversationSessionStore(factory), s.session_ttl_seconds),
         s.history_limit,
-        s.session_ttl_seconds,
     )
 
 
@@ -77,6 +81,7 @@ async def test_messages_land_in_postgres_with_chat_id_role_and_time(
     async with create_session_factory(engine).begin() as session:  # clean up our test rows
         await session.execute(delete(MessageRow).where(MessageRow.chat_id == chat_id))
         await session.execute(delete(CustomerRow).where(CustomerRow.chat_id == chat_id))
+        await session.execute(delete(ConversationSessionRow).where(ConversationSessionRow.chat_id == chat_id))
 
 
 async def test_flushing_redis_keeps_the_context_and_a_restart_does_too(
@@ -97,3 +102,4 @@ async def test_flushing_redis_keeps_the_context_and_a_restart_does_too(
     async with create_session_factory(engine).begin() as session:
         await session.execute(delete(MessageRow).where(MessageRow.chat_id == chat_id))
         await session.execute(delete(CustomerRow).where(CustomerRow.chat_id == chat_id))
+        await session.execute(delete(ConversationSessionRow).where(ConversationSessionRow.chat_id == chat_id))

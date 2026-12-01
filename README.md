@@ -31,10 +31,10 @@ flowchart LR
 
     subgraph app["Python app (FastAPI)"]
         direction LR
-        api["api<br/>webhook, chat, admin"] --> services
+        api["api<br/>webhook (+ signature dependency), chat, admin"] --> services
         services["services<br/>use cases"] --> domain
         infra["infra<br/>adapters"] -. implements .-> domain
-        bootstrap["bootstrap.py<br/>composition root"] -. wires .-> infra
+        bootstrap["bootstrap/<br/>composition root"] -. wires .-> infra
         subgraph domain["domain (ports = Protocols)"]
             direction TB
             agent["SalesAgent + tools"]
@@ -43,8 +43,8 @@ flowchart LR
         end
     end
 
-    infra --> redis[("Redis<br/>history, locks, buffer")]
-    infra --> pg[("Postgres + pgvector<br/>messages, profiles,<br/>handoffs, embeddings")]
+    infra --> redis[("Redis (cache)<br/>session history + state,<br/>locks, buffer")]
+    infra --> pg[("Postgres + pgvector (truth)<br/>sessions, messages, profiles,<br/>handoffs, embeddings")]
     infra --> openai["OpenAI / OpenRouter"]
     infra --> waha
 ```
@@ -52,7 +52,14 @@ flowchart LR
 **The dependency rule:** `api → services → domain ← infra`. The domain defines *ports* (small
 `typing.Protocol` interfaces) and imports no SDK and no framework; a test enforces this
 (`tests/unit/test_domain_purity.py`). `infra` holds the *adapters* that implement the ports (OpenAI, Redis,
-Postgres, WAHA, files). Everything is wired in one place, [`app/bootstrap.py`](app/bootstrap.py).
+Postgres, WAHA, files). Everything is wired in one place, the [`app/bootstrap/`](app/bootstrap/) package
+(one module per area: storage, llm, retrieval, whatsapp, services, lifecycle).
+
+**Conversation sessions:** a session is one visit, a row in `conversation_sessions`. It ends **only** after
+24 h with no message from anyone (customer, bot or staff); a handoff and its release stay in the same session.
+Every message is saved with its role (`user`, `assistant`, `staff`) and its `session_id`. Postgres is the
+truth; Redis caches the open session's history and discovery state, so a Redis flush loses nothing. A
+background sweeper closes idle sessions and writes one summary per session, which the welcome back reads.
 
 ### One message, end to end
 
@@ -71,13 +78,14 @@ sequenceDiagram
     W->>H: POST /webhook (HMAC-signed)
     H-->>W: 200 at once (a few ms)
     H->>I: background task
-    I->>I: filter, dedupe (Redis SET NX), mark seen
+    I->>I: filter chain, dedupe (Redis SET NX), pick a handler
+    Note over I: staff → record + hand off<br/>media → placeholder + text-only reply<br/>text → mark seen, debounce
     I->>D: submit(chat, text)
     Note over D: waits for 4 s of quiet,<br/>takes the per-chat Redis lock,<br/>drains the buffer
     D->>R: reply(chat, combined text)
-    R->>W: start typing
-    R->>C: handle_message
-    C->>C: history (Redis, else Postgres), session, profile
+    R->>C: begin(chat): session, state, handoff, history, returning context
+    R->>W: start typing (only if the bot owns the chat)
+    R->>C: answer(turn, text)
     C->>A: respond(text, history, context)
     A->>L: chat + search_products tool (retry, fall back)
     L-->>A: structured reply (message, handles, stage, profile)
@@ -90,14 +98,17 @@ sequenceDiagram
 
 ```
 app/
-  api/        FastAPI routes: webhook, chat, admin, health (thin: parse, call a service, respond)
-  services/   use cases: IncomingMessageService, Debouncer, ReplyService, ChatService, MemoryService,
-              HandoffService, ReturningCustomerService, EmbeddingIndexer
+  api/        FastAPI routes: webhook, chat, admin, health (thin: parse, call a service, respond);
+              security.py verifies the webhook signature as a dependency, before any parsing
+  services/   use cases: IncomingMessageService (+ inbound/ filters and handlers), Debouncer, ReplyService,
+              ChatService (+ turn.py), MemoryService, SessionService, DiscoveryStateService,
+              SessionSweeper, SessionSummaryService, HandoffService, ReturningCustomerService
   domain/     business rules + ports: agent/, tools/, retrieval/, llm/ (fallback chain), discovery,
               handoff, long_term_profile, models, ports, errors   (no third-party imports)
   infra/      adapters: llm/, cache/ (Redis), db/ (Postgres, pgvector), whatsapp/ (WAHA), catalog/
   core/       settings, logging with phone masking, privacy helpers
-  bootstrap.py  the composition root
+  infra/db/migrations/  Alembic migrations (applied automatically at startup)
+  bootstrap/  the composition root, one module per area
 data/         catalog (products.json, extracted from the store) + knowledge.md (editable FAQ)
 scripts/      check_infra, build_embeddings, eval_retrieval, run_load_test, extract_catalog
 tests/        unit/ (fakes, no network), integration/ (real Docker services), evals/ (conversation + retrieval)
@@ -166,6 +177,20 @@ curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" \
 (Use `127.0.0.1`, not `localhost`: on Windows `localhost` tries IPv6 first and adds ~2 s per new connection.)
 Interactive API docs: <http://127.0.0.1:8000/docs>.
 
+## Database migrations
+
+The schema is managed by **Alembic** ([issue 014](docs/issues/014-alembic-migrations.md)). The app runs
+`alembic upgrade head` at startup, so a normal start always brings the database up to date. The database URL
+comes from `.env` (`Settings`), never from `alembic.ini`.
+
+```bash
+alembic revision --autogenerate -m "add sessions"   # after changing app/infra/db/models.py; review the file it writes
+alembic upgrade head                                # apply by hand (the app also does this at startup)
+alembic downgrade -1                                # undo the last migration
+```
+
+A database created before Alembic is stamped as the baseline (`0001`) automatically, never re-created.
+
 ## Testing
 
 ```bash
@@ -226,20 +251,23 @@ Day-to-day operations:
 | **Idempotency** | [`RedisIdempotencyStore`](app/infra/cache/redis_idempotency.py) | The same WAHA event delivered twice is handled once |
 | **Rate limiting** | [`RedisRateLimiter`](app/infra/cache/redis_rate_limiter.py) | Caps outgoing messages per minute (protects the number) |
 | **Factory** | [`ProductCardFactory`](app/services/product_cards.py) | Builds the picture-and-caption cards |
-| **Dependency injection / composition root** | [`app/bootstrap.py`](app/bootstrap.py), FastAPI `Depends` in `app/api/` | All wiring in one place; tests swap in fakes via `dependency_overrides` |
+| **Dependency injection / composition root** | [`app/bootstrap/`](app/bootstrap/), FastAPI `Depends` in `app/api/` | All wiring in one place; tests swap in fakes via `dependency_overrides` |
+| **Chain of Responsibility** | [`inbound/filters.py`](app/services/inbound/filters.py) | A new ignore rule is a new class registered in bootstrap |
+| **Strategy** | [`inbound/handlers.py`](app/services/inbound/handlers.py) | Staff, media and text messages each have their own handler |
+| **Cache-aside / write-through** | [`MemoryService`](app/services/memory_service.py), [`DiscoveryStateService`](app/services/discovery_state_service.py) | Postgres is the truth, Redis a cache of the open session |
 
 ## Known limits and ideas
 
 - WAHA is an unofficial gateway: use a number you can lose, keep `ALLOWED_NUMBERS` set in testing, respect the rate limit. The official WhatsApp Cloud API is the production-grade alternative.
 - The bot sends only text, bubbles and image cards; it cannot take orders, reserve items or track shipments (it says so and hands over).
 - Replies take 10-40 s because the LLM needs 2-3 sequential calls (see the load-test results); a faster model for simple turns is the first optimisation.
-- Schema changes use an idempotent patch at startup; a migration tool (Alembic) would be the next step.
 - Voice notes and images from customers get a polite "text only for now".
 - The conversation-eval judge is lenient; read the transcripts in the eval report as well as the scores.
 
 ## More documentation
 
 - [`docs/READING-GUIDE.md`](docs/READING-GUIDE.md): the order to read the code in, and every decision that led here
+- [`docs/CODE-REVIEW-GUIDE.md`](docs/CODE-REVIEW-GUIDE.md): a session-by-session walkthrough of every file, with a review checklist and exercises
 - [`docs/issues/README.md`](docs/issues/README.md): the 13 build slices, with acceptance criteria and lessons
 - [`docs/demo-script.md`](docs/demo-script.md): five conversations to run live
 - [`docs/eval-report-latest.md`](docs/eval-report-latest.md) and [`docs/load-test-results.md`](docs/load-test-results.md)

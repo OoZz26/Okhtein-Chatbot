@@ -6,7 +6,7 @@ import pytest
 from app.domain.agent.sales_agent import SalesAgent, load_system_prompt
 from app.domain.errors import InvalidTransitionError
 from app.domain.handoff import ChatMode, HandoffState
-from app.domain.models import IncomingMessage, LLMResponse
+from app.domain.models import ChatMessage, IncomingMessage, LLMResponse
 from app.domain.tools.base import ToolRegistry
 from app.infra.whatsapp.staff_notifier import WhatsAppStaffNotifier, describe
 from app.services.handoff_service import STAFF_REPLY_REASON
@@ -129,7 +129,8 @@ class Pipeline:
             load_system_prompt(),
             3,
         )
-        self.chat = make_chat_service(agent, handoffs=self.handoffs.service)
+        self.memory = make_memory()
+        self.chat = make_chat_service(agent, rig=self.memory, handoffs=self.handoffs.service)
         self.incoming, self.debouncer, self.gateway = make_incoming(self.chat, handoffs=self.handoffs.service)
         self._ids = 0
 
@@ -169,7 +170,7 @@ async def test_after_a_handoff_the_bot_sends_nothing_but_still_stores_the_messag
     assert len(pipeline.gateway.sent) == sent_before  # silence
     assert len(pipeline.llm.calls) == llm_calls_before  # the assistant is not even called
     assert pipeline.gateway.events[-1] != "typing_on"  # and no typing indicator either
-    stored = await pipeline.chat._memory.context(CHAT)
+    stored = await pipeline.memory.service.context(CHAT)
     assert "Hello? Anyone there?" in [m.content for m in stored]  # the message is kept for the team
 
 
@@ -268,3 +269,22 @@ async def test_a_handed_off_chat_still_stores_the_customer_message_for_staff() -
 
     assert result.silent
     assert [m.content for _, m, _ in rig.store.rows] == ["any news?"]
+
+
+async def test_a_handoff_and_its_release_stay_inside_the_same_session() -> None:
+    """016: only 24 h of silence ends a visit; handing off and giving the chat back do not."""
+    handoffs = make_handoffs()
+    rig = make_memory()
+    llm = FakeLLM([reply("Back with you 🤍")])
+    agent = SalesAgent(llm, ToolRegistry([]), InMemoryProducts([]), load_system_prompt(), 3)
+    chat = make_chat_service(agent, rig=rig, handoffs=handoffs.service)
+    await rig.service.record(CHAT, ChatMessage("user", "where is my order?"))
+    await handoffs.service.hand_off(CHAT, "order tracking", "")
+    await chat.handle_message(CHAT, "any news?")  # silent, kept for the team
+
+    await handoffs.service.release(CHAT)
+    await chat.handle_message(CHAT, "thanks, now I want a bag")
+
+    assert len(set(rig.store.session_ids)) == 1
+    history_sent_to_the_llm = " ".join(m.content for m in llm.calls[-1])
+    assert "any news?" in history_sent_to_the_llm

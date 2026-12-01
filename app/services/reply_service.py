@@ -5,7 +5,8 @@ import logging
 from app.core.privacy import mask_chat_id
 from app.domain.errors import OkhteinError
 from app.domain.ports import MessagingGateway
-from app.services.chat_service import HOLDING_MESSAGE, ChatService
+from app.services.chat_service import ChatService
+from app.services.messages import HOLDING_MESSAGE
 from app.services.product_cards import ProductCardFactory
 from app.services.reply_sender import ReplySender
 
@@ -30,10 +31,11 @@ class ReplyService:
         this runs in a background task where nobody could catch them."""
         typing = False
         try:
-            if not await self._chat.is_handed_off(chat_id):  # a person owns the chat: no typing, no reply
+            turn = await self._chat.begin(chat_id)
+            if turn.bot_owns:  # a person owns the chat: no typing, and the result will be silent
                 await self._gateway.start_typing(chat_id)
                 typing = True
-            result = await self._chat.handle_message(chat_id, text, sender_name)
+            result = await self._chat.answer(turn, text, sender_name)
             if not result.silent:
                 await self._sender.send(chat_id, result.message, self._cards.build(result.product_handles))
         except OkhteinError:

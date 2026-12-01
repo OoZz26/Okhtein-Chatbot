@@ -19,6 +19,7 @@ dependencies = [
     "sqlalchemy[asyncio]",
     "asyncpg",
     "pgvector",
+    "alembic",
 ]
 
 [project.optional-dependencies]

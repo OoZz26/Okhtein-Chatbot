@@ -1,14 +1,15 @@
 """Fakes of the domain ports, used instead of mocks so tests exercise real code paths."""
 
 import asyncio
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fakeredis import FakeAsyncRedis
 
 from app.domain.agent.sales_agent import SalesAgent
+from app.domain.conversation_session import ConversationSession
 from app.domain.discovery import CustomerProfile, DiscoveryPolicy, SessionState
 from app.domain.errors import LLMError, MessagingError, RetrievalError
 from app.domain.handoff import HandoffState
@@ -23,19 +24,34 @@ from app.domain.models import (
     ToolSpec,
     VectorFilters,
 )
+from app.domain.ports import ConversationMemory, SessionStore
 from app.domain.retrieval.keyword import KeywordSearch
 from app.domain.retrieval.retrievers import KeywordRetriever
 from app.domain.tools.search_products import SearchProductsTool
+from app.infra.cache.redis_session_state_cache import RedisSessionStateCache
 from app.infra.cache.redis_short_term import RedisShortTermMemory
 from app.services.chat_service import ChatService
 from app.services.debouncer import Debouncer
+from app.services.discovery_state_service import DiscoveryStateService
 from app.services.handoff_service import HandoffService
+from app.services.inbound.filters import AllowlistFilter, GroupFilter, OwnApiMessageFilter, StatusFilter
+from app.services.inbound.handlers import (
+    HandlerSelector,
+    MediaMessageHandler,
+    StaffMessageHandler,
+    TextMessageHandler,
+)
+from app.services.inbound.recorder import SafeRecorder
 from app.services.incoming_message_service import IncomingMessageService
 from app.services.memory_service import MemoryService
 from app.services.product_cards import ProductCardFactory
 from app.services.reply_sender import ReplySender
 from app.services.reply_service import ReplyService
 from app.services.returning_customer_service import ReturningCustomerService
+from app.services.session_service import SessionService
+from app.services.session_summary_service import SessionSummaryService
+from app.services.session_sweeper import SessionSweeper
+from app.services.turn import TurnContextBuilder, TurnRecorder
 
 
 class FakeLLM:
@@ -141,19 +157,102 @@ class FakeClock:
         self.now += timedelta(**delta)
 
 
-class InMemoryConversationStore:
-    """Stands in for Postgres: keeps rows in lists."""
+class InMemoryConversationSessions:
+    """Stands in for the `conversation_sessions` table (ConversationSessionStore port)."""
 
     def __init__(self) -> None:
+        self.sessions: dict[str, ConversationSession] = {}
+        self.ended: set[str] = set()
+        self.ended_at: dict[str, datetime] = {}
+        self.summaries: dict[str, str | None] = {}  # settled sessions (None = closed without a summary)
+        self.states: dict[str, SessionState] = {}
+
+    async def open_session(self, chat_id: str) -> ConversationSession | None:
+        return next(
+            (s for s in self.sessions.values() if s.chat_id == chat_id and s.id not in self.ended), None
+        )
+
+    async def start(self, chat_id: str, at: datetime) -> ConversationSession:
+        existing = await self.open_session(chat_id)
+        if existing is not None:  # the partial unique index: one open session per chat
+            return existing
+        session = ConversationSession(f"session-{len(self.sessions) + 1}", chat_id, at, at)
+        self.sessions[session.id] = session
+        return session
+
+    async def end(self, session_id: str) -> None:
+        if session_id not in self.ended:
+            self.ended.add(session_id)
+            self.ended_at[session_id] = self.sessions[session_id].last_message_at
+
+    async def load_state(self, session_id: str) -> SessionState | None:
+        return self.states.get(session_id)
+
+    async def save_state(self, session_id: str, state: SessionState) -> None:
+        self.states[session_id] = state
+
+    async def idle_open_sessions(
+        self, last_message_before: datetime, limit: int
+    ) -> list[ConversationSession]:
+        idle = [
+            s
+            for s in self.sessions.values()
+            if s.id not in self.ended and s.last_message_at < last_message_before
+        ]
+        return sorted(idle, key=lambda s: s.last_message_at)[:limit]
+
+    async def unsummarized_closed(self, limit: int, chat_id: str | None = None) -> list[ConversationSession]:
+        waiting = [
+            self.sessions[sid]
+            for sid in self.ended
+            if sid not in self.summaries and chat_id in (None, self.sessions[sid].chat_id)
+        ]
+        return sorted(waiting, key=lambda s: self.ended_at[s.id], reverse=True)[:limit]
+
+    async def save_summary(self, session_id: str, summary: str | None, at: datetime) -> bool:
+        if session_id in self.summaries:
+            return False
+        self.summaries[session_id] = summary
+        return True
+
+    async def recent_summaries(self, chat_id: str, limit: int) -> list[str]:
+        mine = [s for s in self.sessions.values() if s.chat_id == chat_id and self.summaries.get(s.id)]
+        newest = sorted(mine, key=lambda s: s.started_at, reverse=True)[:limit]
+        return [self.summaries[s.id] or "" for s in reversed(newest)]
+
+    def count_message(self, session_id: str, at: datetime) -> None:
+        session = self.sessions[session_id]
+        self.sessions[session_id] = replace(
+            session,
+            last_message_at=max(session.last_message_at, at),
+            message_count=session.message_count + 1,
+        )
+
+
+class InMemoryConversationStore:
+    """Stands in for Postgres: keeps rows in lists (and counts each message in its session)."""
+
+    def __init__(self, sessions: InMemoryConversationSessions | None = None) -> None:
         self.rows: list[tuple[str, ChatMessage, datetime]] = []
+        self.session_ids: list[str | None] = []  # parallel to rows
         self.customers: dict[str, str] = {}
+        self._sessions = sessions
 
     async def upsert_customer(self, chat_id: str, display_name: str, seen_at: datetime) -> None:
         if display_name or chat_id not in self.customers:
             self.customers[chat_id] = display_name
 
-    async def save_message(self, chat_id: str, message: ChatMessage, created_at: datetime) -> None:
+    async def save_message(
+        self, chat_id: str, message: ChatMessage, created_at: datetime, session_id: str | None = None
+    ) -> None:
         self.rows.append((chat_id, message, created_at))
+        self.session_ids.append(session_id)
+        if session_id is not None and self._sessions is not None:
+            self._sessions.count_message(session_id, created_at)
+
+    async def session_messages(self, session_id: str, limit: int) -> list[ChatMessage]:
+        rows = [m for (_, m, _), sid in zip(self.rows, self.session_ids, strict=True) if sid == session_id]
+        return rows[-limit:]
 
     async def last_message_at(self, chat_id: str) -> datetime | None:
         times = [at for cid, _, at in self.rows if cid == chat_id]
@@ -169,22 +268,32 @@ class InMemoryConversationStore:
 
 @dataclass
 class MemoryRig:
-    """A real MemoryService wired to fakeredis + the in-memory store, with handles to poke at them."""
+    """A real MemoryService wired to fakeredis + in-memory stores, with handles to poke at them."""
 
     service: MemoryService
     redis: FakeAsyncRedis
     store: InMemoryConversationStore
     clock: FakeClock
+    sessions: SessionService
+    session_rows: InMemoryConversationSessions
+
+    def discovery_states(self) -> DiscoveryStateService:
+        """The discovery state of the same sessions, cached in the same fakeredis."""
+        cache = RedisSessionStateCache(self.redis, ttl_seconds=86400)
+        return DiscoveryStateService(self.sessions, cache, self.session_rows)
 
 
 def make_memory(history_limit: int = 20, ttl_seconds: int = 86400) -> MemoryRig:
+    """`ttl_seconds` is the session idle limit (24 h in production) and the Redis TTL."""
     redis = FakeAsyncRedis(decode_responses=True)
-    store = InMemoryConversationStore()
+    session_rows = InMemoryConversationSessions()
+    store = InMemoryConversationStore(session_rows)
     clock = FakeClock()
+    sessions = SessionService(session_rows, ttl_seconds, clock)
     service = MemoryService(
-        RedisShortTermMemory(redis, history_limit, ttl_seconds), store, history_limit, ttl_seconds, clock
+        RedisShortTermMemory(redis, history_limit, ttl_seconds), store, sessions, history_limit, clock
     )
-    return MemoryRig(service, redis, store, clock)
+    return MemoryRig(service, redis, store, clock, sessions, session_rows)
 
 
 class InMemorySessionStore:
@@ -209,7 +318,7 @@ class InMemoryFollowUps:
 def make_chat_service(
     agent: SalesAgent,
     rig: MemoryRig | None = None,
-    sessions: InMemorySessionStore | None = None,
+    sessions: SessionStore | None = None,
     max_questions: int = 3,
     store_url: str = "https://eg.okhtein.com",
     follow_ups: InMemoryFollowUps | None = None,
@@ -218,14 +327,15 @@ def make_chat_service(
 ) -> ChatService:
     """A real ChatService wired to fakes for every port."""
     rig = rig or make_memory()
+    states = sessions or rig.discovery_states()
+    handoffs = handoffs or make_handoffs().service
+    returning = returning or make_returning(rig).service
     return ChatService(
         agent,
-        rig.service,
-        sessions or InMemorySessionStore(),
+        TurnContextBuilder(rig.service, states, handoffs, returning),
+        TurnRecorder(rig.service, states, returning, follow_ups or InMemoryFollowUps()),
         DiscoveryPolicy(max_questions),
-        follow_ups or InMemoryFollowUps(),
-        handoffs or make_handoffs().service,
-        returning or make_returning(rig).service,
+        handoffs,
         store_url,
     )
 
@@ -310,6 +420,7 @@ def make_incoming(
     idempotency: InMemoryIdempotency | None = None,
     products: Sequence[Product] = (),
     handoffs: HandoffService | None = None,
+    memory: ConversationMemory | None = None,
 ) -> tuple[IncomingMessageService, Debouncer, FakeGateway]:
     """The whole inbound pipeline over fakes. Call `await debouncer.wait_idle()` to let replies finish."""
     gateway = gateway or FakeGateway()
@@ -319,8 +430,16 @@ def make_incoming(
     cards = ProductCardFactory(InMemoryProducts(products), "https://eg.okhtein.com", "EGP")
     replies = ReplyService(chat_service, gateway, sender, cards)
     debouncer = Debouncer(InMemoryBuffer(), InMemoryLock(), replies.reply, 0.0, 1.0, sleep=instant)
+    handoff_service = handoffs or make_handoffs().service
+    recorder = SafeRecorder(memory or make_memory().service)
     incoming = IncomingMessageService(
-        gateway, idempotency or InMemoryIdempotency(), debouncer, handoffs or make_handoffs().service, allowed
+        filters=[GroupFilter(), StatusFilter(), OwnApiMessageFilter(), AllowlistFilter(allowed)],
+        idempotency=idempotency or InMemoryIdempotency(),
+        handlers=HandlerSelector(
+            staff=StaffMessageHandler(recorder, handoff_service),
+            media=MediaMessageHandler(gateway, recorder, handoff_service),
+            text=TextMessageHandler(gateway, debouncer),
+        ),
     )
     return incoming, debouncer, gateway
 
@@ -451,6 +570,7 @@ class ReturningRig:
     service: ReturningCustomerService
     profiles: InMemoryProfileStore
     summarizer: FakeSummarizer
+    summaries: SessionSummaryService
 
 
 def make_returning(
@@ -458,16 +578,50 @@ def make_returning(
     summarizer: FakeSummarizer | None = None,
     summary_wait_seconds: float | None = None,
 ) -> ReturningRig:
-    """ReturningCustomerService over fakes, sharing the memory rig's store and clock."""
+    """ReturningCustomerService over fakes, sharing the memory rig's stores and clock."""
     rig = rig or make_memory()
     profiles, summarizer = InMemoryProfileStore(), summarizer or FakeSummarizer()
+    summaries = SessionSummaryService(rig.session_rows, rig.store, profiles, summarizer, 300, rig.clock)
     service = ReturningCustomerService(
         profiles,
-        rig.store,
-        summarizer,
-        summary_max_chars=300,
+        rig.session_rows,
+        summaries,
+        summaries_in_context=3,
         shown_limit=20,
         clock=rig.clock,
         summary_wait_seconds=summary_wait_seconds,
     )
-    return ReturningRig(service, profiles, summarizer)
+    return ReturningRig(service, profiles, summarizer, summaries)
+
+
+def make_sweeper(
+    rig: MemoryRig,
+    returning: ReturningRig,
+    batch_size: int = 20,
+    interval_seconds: float = 900,
+    idle_seconds: int = 86400,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> SessionSweeper:
+    """The sweeper over the same fakes (and the same summariser) as `returning`."""
+    return SessionSweeper(
+        rig.session_rows,
+        returning.summaries,
+        idle_seconds,
+        interval_seconds,
+        batch_size,
+        clock=rig.clock,
+        sleep=sleep,
+    )
+
+
+class ExplodingMemory:
+    """A memory whose storage is down: `record` always fails."""
+
+    async def context(self, chat_id: str) -> list[ChatMessage]:
+        return []
+
+    async def record(self, chat_id: str, message: ChatMessage, display_name: str = "") -> None:
+        raise RuntimeError("storage is down")
+
+    async def current_session(self, chat_id: str) -> ConversationSession:
+        raise RuntimeError("storage is down")

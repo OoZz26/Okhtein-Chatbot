@@ -3,12 +3,12 @@
 from datetime import datetime
 from typing import cast
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.domain.models import ChatMessage, Role
-from app.infra.db.models import CustomerRow, MessageRow
+from app.infra.db.models import ConversationSessionRow, CustomerRow, MessageRow
 
 
 class PostgresConversationStore:
@@ -25,10 +25,41 @@ class PostgresConversationStore:
         async with self._session_factory.begin() as session:
             await session.execute(statement.on_conflict_do_update(index_elements=["chat_id"], set_=updates))
 
-    async def save_message(self, chat_id: str, message: ChatMessage, created_at: datetime) -> None:
-        row = MessageRow(chat_id=chat_id, role=message.role, content=message.content, created_at=created_at)
+    async def save_message(
+        self, chat_id: str, message: ChatMessage, created_at: datetime, session_id: str | None = None
+    ) -> None:
+        """Save the message and, in the same transaction, count it in its session (so the session's
+        last_message_at can never lag behind its messages)."""
+        row = MessageRow(
+            chat_id=chat_id,
+            role=message.role,
+            content=message.content,
+            created_at=created_at,
+            session_id=session_id,
+        )
         async with self._session_factory.begin() as session:
             session.add(row)
+            if session_id is not None:
+                await session.execute(
+                    update(ConversationSessionRow)
+                    .where(ConversationSessionRow.id == session_id)
+                    .values(
+                        last_message_at=func.greatest(ConversationSessionRow.last_message_at, created_at),
+                        message_count=ConversationSessionRow.message_count + 1,
+                    )
+                )
+
+    async def session_messages(self, session_id: str, limit: int) -> list[ChatMessage]:
+        """The newest `limit` messages of one session, oldest first."""
+        query = (
+            select(MessageRow)
+            .where(MessageRow.session_id == session_id)
+            .order_by(MessageRow.id.desc())
+            .limit(limit)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(query)).scalars().all()
+        return [ChatMessage(cast(Role, row.role), row.content) for row in reversed(rows)]
 
     async def last_message_at(self, chat_id: str) -> datetime | None:
         query = select(func.max(MessageRow.created_at)).where(MessageRow.chat_id == chat_id)

@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import utc_now
 from app.domain.handoff import ChatMode, HandoffState
-from app.infra.db.models import HandoffRow
+from app.infra.db.models import HandoffRow, open_session_id
 
 
 class PostgresHandoffStore:
@@ -37,6 +37,7 @@ class PostgresHandoffStore:
                         reason=state.reason[:255],
                         summary=state.summary,
                         created_at=state.since or self._clock(),
+                        session_id=open_session_id(chat_id),
                     )
                 )
             else:

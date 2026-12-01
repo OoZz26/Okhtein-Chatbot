@@ -33,18 +33,14 @@ class PostgresProfileStore:
             return LongTermProfile()
         return LongTermProfile(
             slots=CustomerProfile().apply(data.get("slots", {})),
-            summary=data.get("summary", ""),
             products_shown=tuple(data.get("products_shown", ())),
-            summarized_until=_parse(data.get("summarized_until")),
             updated_at=_parse(data.get("updated_at")),
         )
 
     async def save(self, chat_id: str, profile: LongTermProfile) -> None:
         data: dict[str, Any] = {
             "slots": profile.slots.known(),
-            "summary": profile.summary,
             "products_shown": list(profile.products_shown),
-            "summarized_until": profile.summarized_until.isoformat() if profile.summarized_until else None,
             "updated_at": profile.updated_at.isoformat() if profile.updated_at else None,
         }
         now = self._clock()

@@ -29,6 +29,21 @@ The bot is built as **vertical slices (tracer bullets)**: every issue cuts throu
 | 012 | [Load test](012-load-test.md) | 008 | 20m | ✅ Done |
 | 013 | [README & demo](013-readme-demo.md) | all | 10m | ✅ Done ⏳ |
 
+### Phase 2: sessions, full transcript, and refactoring from the code review
+
+| # | Slice | Blocked by | Est. | Status |
+|---|---|---|---|---|
+| 014 | [Database migrations with Alembic (prefactor)](014-alembic-migrations.md) | — | 25m | ✅ Done |
+| 015 | [Every message is saved, with who sent it](015-save-every-message-with-sender.md) | — | 30m | ✅ Done |
+| 016 | [Conversation sessions in Postgres (24 h inactivity)](016-conversation-sessions.md) | 014, 015 | 50m | ✅ Done |
+| 017 | [A summary per session](017-session-summaries.md) | 016 | 30m | ✅ Done |
+| 018 | [Refactor: webhook security as its own layer](018-webhook-security-separated.md) | — | 20m | ✅ Done |
+| 019 | [Refactor: incoming-message filter chain and handlers](019-incoming-message-pipeline.md) | 015 | 30m | ✅ Done |
+| 020 | [Refactor: slimmer ChatService and ReplyService](020-slim-chat-and-reply-services.md) | 016 | 25m | ✅ Done |
+| 021 | [Refactor: SalesAgent split into prompt, loop and validation](021-split-sales-agent.md) | — | 25m | ✅ Done |
+| 022 | [Refactor: shared connections and a split composition root](022-infra-and-wiring-hygiene.md) | — | 25m | ✅ Done |
+| 023 | [Products we don't sell: say so, don't push a random piece](023-products-we-dont-sell.md) | — | 20m | ✅ Done |
+
 Statuses: ⚪ Todo · 🟡 Ready · 🔵 In progress · ✅ Done · ⏳ done in code, a manual phone/`.env` check is still pending (see [`../morning-checklist.md`](../morning-checklist.md))
 
 **Critical path:** 001 → 002 → 003 gives a working WhatsApp bot in ~1h15. After that 004, 006,
@@ -46,7 +61,19 @@ Statuses: ⚪ Todo · 🟡 Ready · 🔵 In progress · ✅ Done · ⏳ done in 
             └─► 009                    013 after all
 ```
 
+Phase 2:
+```
+014 ─┐
+015 ─┴─► 016 ─┬─► 017
+015 ─► 019     └─► 020
+018, 021, 022: independent, any time
+```
+
 ## Engineering principles (apply to every slice)
+
+The binding version of these rules is the project constitution, [`.specify/memory/constitution.md`](../../.specify/memory/constitution.md)
+(managed with [Spec Kit](https://github.com/github/spec-kit), `/speckit-constitution`). Every issue from 014 on has a
+**Constitution check** section naming the principles it serves. The summary below must stay consistent with it.
 
 ### Layers and the dependency rule
 ```

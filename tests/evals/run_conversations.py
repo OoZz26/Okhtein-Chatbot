@@ -18,17 +18,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fakeredis import FakeAsyncRedis
-
 from app.bootstrap import build_agent, build_llm
 from app.core.config import Settings, get_settings
 from app.domain.discovery import DiscoveryPolicy
 from app.domain.profile_summarizer import LLMProfileSummarizer
-from app.infra.cache.redis_session_store import RedisSessionStore
 from app.infra.catalog.json_repository import JsonProductRepository
 from app.infra.llm.openai_provider import OpenAICompatibleProvider
 from app.services.chat_service import ChatService
 from app.services.returning_customer_service import ReturningCustomerService
+from app.services.session_summary_service import SessionSummaryService
+from app.services.turn import TurnContextBuilder, TurnRecorder
 from tests.evals.checks import BotTurn, CheckResult, run_checks
 from tests.evals.judge import DIMENSIONS, Judge, ReplyScore
 from tests.fakes import InMemoryFollowUps, InMemoryProfileStore, make_handoffs, make_memory
@@ -70,30 +69,36 @@ class EvalStack:
 def build_stack(settings: Settings) -> EvalStack:
     """A fresh stack per scenario, so expiring one scenario's session cannot disturb the others."""
     rig = make_memory(settings.history_limit, settings.session_ttl_seconds)
-    session_redis = FakeAsyncRedis(decode_responses=True)
-    returning = ReturningCustomerService(
-        InMemoryProfileStore(),
+    profiles = InMemoryProfileStore()
+    summaries = SessionSummaryService(
+        rig.session_rows,
         rig.store,
+        profiles,
         LLMProfileSummarizer(build_llm(settings)),  # the real summariser: this is what the eval tests
         settings.profile_summary_max_chars,
+        clock=rig.clock,
+    )
+    returning = ReturningCustomerService(
+        profiles,
+        rig.session_rows,
+        summaries,
+        settings.session_summaries_in_context,
         settings.profile_products_shown_limit,
         clock=rig.clock,
     )
+    states, handoffs = rig.discovery_states(), make_handoffs().service
     service = ChatService(
         build_agent(),
-        rig.service,
-        RedisSessionStore(session_redis, settings.session_ttl_seconds),
+        TurnContextBuilder(rig.service, states, handoffs, returning),
+        TurnRecorder(rig.service, states, returning, InMemoryFollowUps()),
         DiscoveryPolicy(settings.max_discovery_questions, settings.session_products_shown_limit),
-        InMemoryFollowUps(),
-        make_handoffs().service,
-        returning,
+        handoffs,
         settings.store_url,
     )
 
     async def expire_session() -> None:
-        """The customer disappears for longer than the session TTL: Redis forgets, the clock moves on."""
+        """The customer goes quiet for longer than the session idle limit: Redis forgets, time moves on."""
         await rig.redis.flushall()
-        await session_redis.flushall()
         rig.clock.advance(seconds=settings.session_ttl_seconds + 1)
 
     return EvalStack(service, expire_session)

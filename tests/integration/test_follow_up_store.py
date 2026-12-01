@@ -9,8 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.config import get_settings
 from app.infra.db.follow_up_store import PostgresFollowUpStore
+from app.infra.db.migrator import upgrade_to_head
 from app.infra.db.models import FollowUpRow
-from app.infra.db.session import create_engine, create_session_factory, create_tables
+from app.infra.db.session import create_engine, create_session_factory
 
 pytestmark = pytest.mark.integration
 
@@ -19,7 +20,7 @@ pytestmark = pytest.mark.integration
 async def engine() -> AsyncIterator[AsyncEngine]:
     s = get_settings()
     eng = create_engine(s.postgres_host, s.postgres_port, s.postgres_user, s.postgres_password, s.postgres_db)
-    await create_tables(eng)
+    await upgrade_to_head(eng)
     yield eng
     await eng.dispose()
 

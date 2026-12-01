@@ -55,7 +55,7 @@ def create_app(
 
 
 app = create_app(
-    startup=bootstrap.init_storage,
-    shutdown=bootstrap.close_storage,
+    startup=bootstrap.startup,
+    shutdown=bootstrap.shutdown,
     load_test_mode=get_settings().load_test_mode,
 )

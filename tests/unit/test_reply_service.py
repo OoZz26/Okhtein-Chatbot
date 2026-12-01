@@ -2,19 +2,27 @@ import json
 from typing import Any
 
 from app.domain.agent.sales_agent import SalesAgent, load_system_prompt
+from app.domain.discovery import SessionState
 from app.domain.errors import PermanentLLMError
+from app.domain.handoff import HandoffState
 from app.domain.llm.fallback_chain import FallbackLLMProvider, ProviderSlot
 from app.domain.models import IncomingMessage, LLMResponse
 from app.domain.tools.base import ToolRegistry
-from app.services.chat_service import HOLDING_MESSAGE, ChatResult
+from app.services.chat_service import ChatResult
+from app.services.handoff_service import HandoffService
+from app.services.messages import HOLDING_MESSAGE
 from app.services.product_cards import ProductCardFactory
 from app.services.reply_sender import ReplySender
 from app.services.reply_service import ReplyService
+from app.services.turn import Turn
 from tests.fakes import (
+    FakeClock,
     FakeGateway,
     FakeLLM,
+    InMemoryHandoffStore,
     InMemoryProducts,
     NoLimit,
+    RecordingNotifier,
     ScriptedProvider,
     instant,
     make_chat_service,
@@ -66,10 +74,10 @@ async def test_typing_is_cleared_even_when_the_assistant_fails() -> None:
 class BrokenStorageChat:
     """A chat service whose database is down: it raises something that is not an OkhteinError."""
 
-    async def is_handed_off(self, chat_id: str) -> bool:
-        return False
+    async def begin(self, chat_id: str) -> Turn:
+        return Turn(chat_id, SessionState(), bot_owns=True)
 
-    async def handle_message(self, chat_id: str, text: str, sender_name: str = "") -> ChatResult:
+    async def answer(self, turn: Turn, text: str, sender_name: str = "") -> ChatResult:
         raise ConnectionError("postgres is restarting")
 
 
@@ -83,3 +91,32 @@ async def test_an_unexpected_storage_failure_still_gets_the_holding_message() ->
 
     assert gateway.sent == [(CHAT, HOLDING_MESSAGE)]  # never silence
     assert gateway.events[-1] == "typing_off"
+
+
+class CountingHandoffStore(InMemoryHandoffStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lookups = 0
+
+    async def get(self, chat_id: str) -> HandoffState:
+        self.lookups += 1
+        return await super().get(chat_id)
+
+
+async def test_one_handoff_lookup_per_incoming_message() -> None:
+    """020: typing and the reply both come from the same lookup (Turn.bot_owns)."""
+    store = CountingHandoffStore()
+    handoffs = HandoffService(store, RecordingNotifier(), 12.0, FakeClock())
+    reply = LLMResponse(json.dumps({"message": "Here!", "product_handles": []}))
+    agent = SalesAgent(
+        FakeLLM([reply]), ToolRegistry([]), InMemoryProducts([CLUTCH]), load_system_prompt(), 3
+    )
+    incoming, debouncer, gateway = make_incoming(
+        make_chat_service(agent, handoffs=handoffs), handoffs=handoffs
+    )
+
+    await incoming.handle(IncomingMessage("m1", CHAT, "I want a clutch"))
+    await debouncer.wait_idle()
+
+    assert gateway.sent == [(CHAT, "Here!")]
+    assert store.lookups == 1

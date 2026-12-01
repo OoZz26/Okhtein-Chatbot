@@ -8,7 +8,9 @@ from app.infra.whatsapp.waha_gateway import WahaGateway
 
 
 def gateway(handler: httpx.MockTransport) -> WahaGateway:
-    return WahaGateway("http://waha:3000/", "secret-key", "default", 5.0, transport=handler)
+    return WahaGateway(
+        "http://waha:3000/", "secret-key", "default", 5.0, httpx.AsyncClient(transport=handler)
+    )
 
 
 async def test_send_text_posts_to_waha_with_api_key() -> None:
@@ -78,3 +80,22 @@ async def test_http_errors_become_messaging_errors() -> None:
     failing = httpx.MockTransport(lambda _: httpx.Response(500))
     with pytest.raises(MessagingError):
         await gateway(failing).send_text("201001234567@c.us", "hello")
+
+
+async def test_every_call_reuses_the_injected_client() -> None:
+    clients: list[httpx.AsyncClient] = []
+
+    class SpyClient(httpx.AsyncClient):
+        async def post(self, *args: object, **kwargs: object) -> httpx.Response:  # type: ignore[override]
+            clients.append(self)
+            return await super().post(*args, **kwargs)  # type: ignore[arg-type]
+
+    injected = SpyClient(transport=httpx.MockTransport(lambda _: httpx.Response(201, json={})))
+    waha = WahaGateway("http://waha:3000", "k", "default", 5.0, injected)
+
+    await waha.start_typing("2010@c.us")
+    await waha.send_text("2010@c.us", "hi")
+    await waha.stop_typing("2010@c.us")
+
+    assert clients == [injected, injected, injected]
+    assert not injected.is_closed  # the gateway never closes a client it does not own

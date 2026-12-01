@@ -17,6 +17,7 @@ from tests.fakes import (
     make_memory,
     make_product,
     make_returning,
+    make_sweeper,
 )
 
 CHAT = "201001234567@c.us"
@@ -44,10 +45,10 @@ class TestLongTermProfileMerge:
 
         assert merged.products_shown == ("b", "c", "d")  # no duplicates; only the newest 3 kept
 
-    def test_the_summary_is_bounded_and_cut_at_a_word(self) -> None:
+    def test_a_summary_is_bounded_and_cut_at_a_word(self) -> None:
         long_text = "Likes bold gold pieces and evening clutches " * 20
 
-        summary = LongTermProfile().with_summary(long_text, NOW, NOW, max_chars=80).summary
+        summary = bound(long_text, max_chars=80)
 
         assert len(summary) <= 80
         assert summary.endswith("…")
@@ -59,17 +60,16 @@ class TestLongTermProfileMerge:
     def test_describe_tells_the_agent_what_is_known(self) -> None:
         text = LongTermProfile(
             slots=CustomerProfile(colour="gold"),
-            summary="Likes bold pieces.",
             products_shown=("lotus-clutch",),
-        ).describe()
+        ).describe(["Likes bold pieces.", "Wanted a wedding clutch."])
 
-        assert "Likes bold pieces." in text
+        assert text.index("Likes bold pieces.") < text.index("Wanted a wedding clutch.")  # oldest first
         assert "colour: gold" in text
         assert "lotus-clutch" in text
 
     def test_an_empty_profile_is_empty(self) -> None:
         assert LongTermProfile().is_empty
-        assert not LongTermProfile(summary="x").is_empty
+        assert not LongTermProfile(products_shown=("x",)).is_empty
 
 
 class TestSummarizer:
@@ -98,6 +98,12 @@ async def visit(rig: MemoryRig, text: str, reply: str, hours_later: float = 0) -
     await rig.service.record(CHAT, ChatMessage("assistant", reply))
 
 
+async def come_back(rig: MemoryRig, hours_later: float = 25) -> None:
+    """The customer returns after a quiet spell: the idle session closes and a new one opens."""
+    rig.clock.advance(hours=hours_later)
+    await rig.sessions.current(CHAT)
+
+
 class TestReturningCustomerService:
     async def test_a_first_ever_message_has_no_profile_and_no_welcome_back(self) -> None:
         returning = make_returning()
@@ -113,6 +119,7 @@ class TestReturningCustomerService:
         returning = make_returning(rig, FakeSummarizer("Likes bold gold pieces."))
         await visit(rig, "I love bold gold rings", "Here are three gold rings")
         await returning.service.remember(CHAT, CustomerProfile(colour="gold"), ["bond-ring"])
+        await come_back(rig)
 
         context = await returning.service.context_for(CHAT, new_session=True)
 
@@ -124,26 +131,42 @@ class TestReturningCustomerService:
             "Here are three gold rings",
         ]
 
+    async def test_a_summary_the_sweeper_already_wrote_is_used_without_another_llm_call(self) -> None:
+        rig = make_memory()
+        returning = make_returning(rig, FakeSummarizer("Likes bold gold pieces."))
+        await visit(rig, "I love gold", "Lovely")
+        await come_back(rig)
+        await make_sweeper(rig, returning).sweep()  # the sweeper got there first
+
+        context = await returning.service.context_for(CHAT, new_session=True)
+
+        assert "Likes bold gold pieces." in context.notes
+        assert len(returning.summarizer.calls) == 1  # only the sweeper's call
+
     async def test_the_same_visit_is_never_summarised_twice(self) -> None:
         rig = make_memory()
         returning = make_returning(rig)
         await visit(rig, "I love gold", "Lovely")
+        await come_back(rig)
 
         await returning.service.context_for(CHAT, new_session=True)
         await returning.service.context_for(CHAT, new_session=True)
 
         assert len(returning.summarizer.calls) == 1  # the second new-session check found nothing new
 
-    async def test_only_what_happened_since_the_last_summary_is_summarised(self) -> None:
+    async def test_the_notes_hold_the_last_three_visits_oldest_first(self) -> None:
         rig = make_memory()
-        returning = make_returning(rig, FakeSummarizer("First visit.", "Both visits."))
-        await visit(rig, "gold please", "ok")
-        await returning.service.context_for(CHAT, new_session=True)
+        returning = make_returning(rig, FakeSummarizer("Visit 1.", "Visit 2.", "Visit 3.", "Visit 4."))
+        for i in range(4):
+            await visit(rig, f"gold {i}", "ok")
+            await come_back(rig)
+            await returning.service.context_for(CHAT, new_session=True)
 
-        await visit(rig, "now silver", "sure", hours_later=48)
-        await returning.service.context_for(CHAT, new_session=True)
+        notes = (await returning.service.context_for(CHAT, new_session=True)).notes
 
-        assert [m.content for m in returning.summarizer.calls[1]] == ["now silver", "sure"]
+        assert "Visit 1." not in notes  # only the newest three
+        assert notes.index("Visit 2.") < notes.index("Visit 3.") < notes.index("Visit 4.")
+        assert [m.content for m in returning.summarizer.calls[3]] == ["gold 3", "ok"]  # one visit per summary
 
     async def test_inside_a_live_session_there_is_no_summary_and_no_welcome(self) -> None:
         rig = make_memory()
@@ -161,16 +184,19 @@ class TestReturningCustomerService:
         rig = make_memory()
         returning = make_returning(rig)
         await rig.service.record(CHAT, ChatMessage("user", "hi"))
+        await come_back(rig)
 
-        await returning.service.context_for(CHAT, new_session=True)
+        context = await returning.service.context_for(CHAT, new_session=True)
 
         assert returning.summarizer.calls == []
+        assert not context.welcome_back  # nothing known about this customer
 
     async def test_a_failing_summarizer_never_blocks_the_conversation(self) -> None:
         rig = make_memory()
         returning = make_returning(rig, FakeSummarizer(fail=True))
         await visit(rig, "I love gold", "Lovely")
         await returning.service.remember(CHAT, CustomerProfile(colour="gold"), [])
+        await come_back(rig)
 
         context = await returning.service.context_for(CHAT, new_session=True)
 
@@ -183,6 +209,7 @@ class TestReturningCustomerService:
         for i in range(35):  # 70 messages, more than the 60 a summary reads
             await visit(rig, f"message {i}", "ok")
         await visit(rig, "actually I prefer silver now", "Silver it is")
+        await come_back(rig)
 
         await returning.service.context_for(CHAT, new_session=True)
 
@@ -195,26 +222,16 @@ class TestReturningCustomerService:
         returning = make_returning(rig, FakeSummarizer("Likes gold.", delay=0.2), summary_wait_seconds=0.01)
         await visit(rig, "I love gold", "Lovely")
         await returning.service.remember(CHAT, CustomerProfile(colour="gold"), [])
+        await come_back(rig)
 
         context = await returning.service.context_for(CHAT, new_session=True)
 
         assert context.welcome_back and "colour: gold" in context.notes  # welcomed back from the slots
         assert "Likes gold." not in context.notes  # the summary was not ready yet...
         await returning.service.wait_idle()
-        assert returning.profiles.profiles[CHAT].summary == "Likes gold."  # ...and is stored for later
-
-    async def test_slots_saved_while_the_summary_runs_are_not_overwritten(self) -> None:
-        rig = make_memory()
-        returning = make_returning(rig, FakeSummarizer("Likes gold.", delay=0.05), summary_wait_seconds=0.0)
-        await visit(rig, "I love gold", "Lovely")
-
-        await returning.service.context_for(CHAT, new_session=True)
-        await returning.service.remember(CHAT, CustomerProfile(colour="silver"), [])  # this turn, meanwhile
-        await returning.service.wait_idle()
-
-        stored = returning.profiles.profiles[CHAT]
-        assert stored.summary == "Likes gold."
-        assert stored.slots.colour == "silver"  # the summary did not erase what this turn learned
+        assert await rig.session_rows.recent_summaries(CHAT, 3) == [
+            "Likes gold."
+        ]  # ...and is stored for later
 
     async def test_remember_writes_through_each_turn_and_skips_empty_turns(self) -> None:
         returning: ReturningRig = make_returning()

@@ -14,6 +14,7 @@ from app.domain.errors import PermanentLLMError, TransientLLMError
 from app.domain.models import ChatMessage, LLMResponse, ToolCall, ToolSpec
 
 SERVER_ERROR_FLOOR = 500
+STAFF_PREFIX = "[Team member]: "
 
 
 class OpenAICompatibleProvider:
@@ -97,6 +98,10 @@ class OpenAICompatibleProvider:
     def _message(message: ChatMessage) -> dict[str, Any]:
         if message.role == "tool":
             return {"role": "tool", "tool_call_id": message.tool_call_id, "content": message.content}
+        if (
+            message.role == "staff"
+        ):  # the model has no such role: a colleague's words are shown as ours, marked
+            return {"role": "assistant", "content": f"{STAFF_PREFIX}{message.content}"}
         payload: dict[str, Any] = {"role": message.role, "content": message.content}
         if message.tool_calls:
             payload["tool_calls"] = [

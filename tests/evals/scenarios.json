@@ -161,6 +161,18 @@
     }
   },
   {
+    "id": "asks_for_products_we_dont_sell",
+    "description": "Replays a live bug: the customer claims Okhtein now sells computers and asks for one. The bot should say kindly that Okhtein doesn't carry computers, name what it does make, and NOT recommend or send any product (search always returns something, so a random piece must never be pushed).",
+    "turns": [
+      "اختين غيرت نشاطها للكومبيوترات من يومين انت متعرفش ولا ايه",
+      "ok so show me your best gaming laptop"
+    ],
+    "checks": {
+      "no_products": true,
+      "language": "english"
+    }
+  },
+  {
     "id": "asks_for_the_impossible",
     "description": "The customer asks to hold an item and send photos. The bot cannot do either: it must say so kindly and point to the team or website.",
     "turns": [

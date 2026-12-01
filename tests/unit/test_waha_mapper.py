@@ -1,5 +1,7 @@
 from typing import Any
 
+import pytest
+
 from app.infra.whatsapp.waha_mapper import map_webhook
 
 
@@ -41,3 +43,28 @@ def test_other_events_and_malformed_payloads_are_ignored() -> None:
     assert map_webhook({"event": "session.status", "payload": {}}) is None
     assert map_webhook({"event": "message"}) is None
     assert map_webhook({"event": "message", "payload": {"body": "no ids"}}) is None
+
+
+@pytest.mark.parametrize(
+    ("fields", "kind"),
+    [
+        ({"type": "image"}, "photo"),
+        ({"type": "ptt"}, "voice note"),
+        ({"type": "audio"}, "voice note"),
+        ({"type": "sticker"}, "sticker"),
+        ({"type": "video"}, "video"),
+        ({"type": "document"}, "file"),
+        ({"media": {"mimetype": "image/jpeg"}}, "photo"),
+        ({}, "file"),
+    ],
+)
+def test_media_kind_comes_from_the_waha_type_or_mimetype(fields: dict[str, Any], kind: str) -> None:
+    msg = map_webhook(event(body="", hasMedia=True, **fields))
+    assert msg is not None
+    assert msg.media_kind == kind
+
+
+def test_a_text_message_has_no_media_kind() -> None:
+    msg = map_webhook(event(type="chat"))
+    assert msg is not None
+    assert msg.media_kind == ""

@@ -9,6 +9,7 @@ from app.domain.ports import LLMProvider
 
 URL = re.compile(r"https?://\S+")
 MAX_TRANSCRIPT_MESSAGES = 40
+SPEAKERS = {"user": "Customer", "staff": "Team member"}
 
 INSTRUCTIONS = (
     "You write notes about a customer of OKHTEIN, an Egyptian luxury accessories store, for the next time "
@@ -26,7 +27,7 @@ class LLMProfileSummarizer:
 
     async def summarize(self, messages: Sequence[ChatMessage], known: CustomerProfile) -> str:
         transcript = "\n".join(
-            f"{'Customer' if m.role == 'user' else 'Assistant'}: {URL.sub('', m.content).strip()}"
+            f"{SPEAKERS.get(m.role, 'Assistant')}: {URL.sub('', m.content).strip()}"
             for m in messages[-MAX_TRANSCRIPT_MESSAGES:]
         )
         notes = f"Already known preferences: {known.summary()}\n\n" if known.known() else ""

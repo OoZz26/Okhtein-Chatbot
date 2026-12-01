@@ -104,3 +104,19 @@ async def test_reasoning_effort_is_sent_only_when_set(effort: str, sent: str | N
     await provider(httpx2.MockTransport(record), reasoning_effort=effort).chat(MESSAGES)
 
     assert bodies[0].get("reasoning_effort") == sent
+
+
+async def test_staff_messages_reach_the_model_as_marked_assistant_messages() -> None:
+    bodies: list[dict[str, object]] = []
+
+    def record(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(200, json=COMPLETION)
+
+    history = [ChatMessage("user", "hold it?"), ChatMessage("staff", "Yes, until Friday")]
+    await provider(httpx2.MockTransport(record)).chat(history)
+
+    assert bodies[0]["messages"] == [
+        {"role": "user", "content": "hold it?"},
+        {"role": "assistant", "content": "[Team member]: Yes, until Friday"},
+    ]

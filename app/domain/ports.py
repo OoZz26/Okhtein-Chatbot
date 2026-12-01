@@ -1,14 +1,16 @@
 """Ports: the interfaces the domain needs from the outside world. Adapters in `infra` implement them."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any, Protocol
 
+from app.domain.conversation_session import ConversationSession
 from app.domain.discovery import CustomerProfile, SessionState
 from app.domain.handoff import HandoffState
 from app.domain.long_term_profile import LongTermProfile
 from app.domain.models import (
     ChatMessage,
+    IncomingMessage,
     IndexedProduct,
     LLMResponse,
     Product,
@@ -74,7 +76,15 @@ class ConversationStore(Protocol):
 
     async def upsert_customer(self, chat_id: str, display_name: str, seen_at: datetime) -> None: ...
 
-    async def save_message(self, chat_id: str, message: ChatMessage, created_at: datetime) -> None: ...
+    async def save_message(
+        self, chat_id: str, message: ChatMessage, created_at: datetime, session_id: str | None = None
+    ) -> None:
+        """Saves the message and, when `session_id` is given, counts it in that session (same transaction)."""
+        ...
+
+    async def session_messages(self, session_id: str, limit: int) -> list[ChatMessage]:
+        """The newest `limit` messages of one session, oldest first."""
+        ...
 
     async def last_message_at(self, chat_id: str) -> datetime | None: ...
 
@@ -90,6 +100,10 @@ class ConversationMemory(Protocol):
 
     async def record(self, chat_id: str, message: ChatMessage, display_name: str = "") -> None: ...
 
+    async def current_session(self, chat_id: str) -> ConversationSession:
+        """The visit the chat's next message belongs to (`is_new` on its first turn)."""
+        ...
+
 
 class SessionStore(Protocol):
     """Remembers the discovery state (stage, customer profile, questions asked) for a chat session."""
@@ -97,6 +111,52 @@ class SessionStore(Protocol):
     async def load(self, chat_id: str) -> SessionState: ...
 
     async def save(self, chat_id: str, state: SessionState) -> None: ...
+
+
+class SessionStateCache(Protocol):
+    """Fast copy of the current session's discovery state (Redis). A miss is None, never a blank state."""
+
+    async def get(self, chat_id: str) -> SessionState | None: ...
+
+    async def put(self, chat_id: str, state: SessionState) -> None: ...
+
+    async def clear(self, chat_id: str) -> None: ...
+
+
+class ConversationSessionStore(Protocol):
+    """Durable conversation sessions (Postgres): at most one open session per chat."""
+
+    async def open_session(self, chat_id: str) -> ConversationSession | None: ...
+
+    async def start(self, chat_id: str, at: datetime) -> ConversationSession:
+        """Opens a session, or returns the one a concurrent caller opened first."""
+        ...
+
+    async def end(self, session_id: str) -> None:
+        """Closes the session at its last message (when the visit really ended)."""
+        ...
+
+    async def load_state(self, session_id: str) -> SessionState | None: ...
+
+    async def save_state(self, session_id: str, state: SessionState) -> None: ...
+
+    async def idle_open_sessions(
+        self, last_message_before: datetime, limit: int
+    ) -> list[ConversationSession]:
+        """Open sessions whose last message is older than the cutoff, oldest first."""
+        ...
+
+    async def unsummarized_closed(self, limit: int, chat_id: str | None = None) -> list[ConversationSession]:
+        """Closed sessions still waiting for their summary, newest first (optionally one chat's only)."""
+        ...
+
+    async def save_summary(self, session_id: str, summary: str | None, at: datetime) -> bool:
+        """Settle a closed session once: `summary` None means 'nothing to learn'. False if already settled."""
+        ...
+
+    async def recent_summaries(self, chat_id: str, limit: int) -> list[str]:
+        """The newest `limit` summaries of the chat's sessions, oldest first."""
+        ...
 
 
 class FollowUpStore(Protocol):
@@ -195,3 +255,15 @@ class ProfileSummarizer(Protocol):
     """Writes a short summary of a finished session (an LLM call)."""
 
     async def summarize(self, messages: Sequence[ChatMessage], known: CustomerProfile) -> str: ...
+
+
+class WebhookVerifier(Protocol):
+    """Authenticates an inbound webhook from its raw body and signature header."""
+
+    header_name: str
+
+    def verify(self, body: bytes, signature: str | None) -> bool: ...
+
+
+InboundTranslator = Callable[[dict[str, Any]], IncomingMessage | None]
+"""Turns a provider's webhook event into our IncomingMessage (None when it is not a customer message)."""

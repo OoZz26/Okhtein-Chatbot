@@ -81,7 +81,10 @@ class Settings(BaseSettings):
     typing_max_delay_seconds: float = 3.0
     send_rate_limit_per_minute: int = 60
     handoff_timeout_hours: float = 12.0
-    profile_summary_max_chars: int = 300
+    profile_summary_max_chars: int = 300  # one session summary
+    session_summaries_in_context: int = 3  # earlier visits the welcome-back notes include
+    session_sweep_interval_seconds: float = 15 * 60
+    session_sweep_batch_size: int = 20  # sessions closed / summarised per sweep
     profile_products_shown_limit: int = 20
     profile_summary_wait_seconds: float = 3.0
     staff_phone: str = Field(default="", description="WhatsApp number that gets handoff alerts")
